@@ -1160,6 +1160,49 @@ fn total_byte_size_from_column_statistics(
         .unwrap_or(Precision::Absent)
 }
 
+/// [`max_distinct_count`] for an inner join key, which also bounds a
+/// floating-point key that has no reported distinct count.
+///
+/// A float range holds far more values than any input has rows, so such a key
+/// would count as unique. A key whose bounds are whole numbers most likely holds
+/// whole numbers only (an integer key stored as float), so it is assumed to have
+/// at most one distinct value per whole number in its range.
+fn inner_join_distinct_count(
+    num_rows: &Precision<usize>,
+    stats: &ColumnStatistics,
+) -> Precision<usize> {
+    let count = max_distinct_count(num_rows, stats);
+    if stats.distinct_count != Precision::Absent {
+        return count;
+    }
+    match (
+        stats.min_value.get_value().and_then(whole_float),
+        stats.max_value.get_value().and_then(whole_float),
+    ) {
+        (Some(min), Some(max)) if min <= max => {
+            // The cast saturates for ranges beyond `usize::MAX`.
+            let range = Precision::Inexact((max - min + 1.0) as usize);
+            match count.get_value() {
+                Some(_) => count.min(&range),
+                None => range,
+            }
+        }
+        _ => count,
+    }
+}
+
+/// The value of a floating-point scalar that is a finite whole number.
+fn whole_float(value: &ScalarValue) -> Option<f64> {
+    let value = match value {
+        ScalarValue::Float16(Some(v)) => v.to_f64(),
+        ScalarValue::Float32(Some(v)) => f64::from(*v),
+        ScalarValue::Float64(Some(v)) => *v,
+        _ => return None,
+    };
+    // `fract` is NaN for NaN and infinities, so they are rejected too.
+    (value.fract() == 0.0).then_some(value)
+}
+
 /// Estimate the inner join cardinality by using the basic building blocks of
 /// column-level statistics and the total row count. This is a very naive and
 /// a very conservative implementation that can quickly give up if there is not
@@ -1199,8 +1242,8 @@ fn estimate_inner_join_cardinality(
         .iter()
         .zip(right_column_statistics.iter())
     {
-        let left_max_distinct = max_distinct_count(left_num_rows, left_stat);
-        let right_max_distinct = max_distinct_count(right_num_rows, right_stat);
+        let left_max_distinct = inner_join_distinct_count(left_num_rows, left_stat);
+        let right_max_distinct = inner_join_distinct_count(right_num_rows, right_stat);
         let max_distinct = left_max_distinct.max(&right_max_distinct);
         if max_distinct.get_value().is_some() {
             // Seems like there are a few implementations of this algorithm that implement
@@ -4174,6 +4217,31 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_inner_join_cardinality_float_keys_without_distinct_count() {
+        let estimate = |min: f64, max: f64, distinct_count| {
+            let statistics = |num_rows| Statistics {
+                num_rows: Inexact(num_rows),
+                total_byte_size: Absent,
+                column_statistics: vec![ColumnStatistics {
+                    min_value: Inexact(ScalarValue::from(min)),
+                    max_value: Inexact(ScalarValue::from(max)),
+                    distinct_count,
+                    ..Default::default()
+                }],
+            };
+            estimate_inner_join_cardinality(&statistics(100), &statistics(100_000))
+        };
+
+        // Whole bounds: at most one distinct value per whole number in range.
+        assert_eq!(estimate(1.0, 1000.0, Absent), Some(Inexact(10_000)));
+        // Fractional bounds say nothing about the number of distinct values.
+        assert_eq!(estimate(0.5, 1000.0, Absent), Some(Inexact(100)));
+        assert_eq!(estimate(1.0, f64::INFINITY, Absent), Some(Inexact(100)));
+        // A reported distinct count takes precedence over the range.
+        assert_eq!(estimate(1.0, 1000.0, Inexact(50_000)), Some(Inexact(200)));
     }
 
     #[test]
